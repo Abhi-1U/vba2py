@@ -1,24 +1,41 @@
 """The openpyxl-backed subset of the Excel object model."""
 
 import os
+import re
 from copy import copy
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from openpyxl import Workbook as OpenpyxlWorkbook, load_workbook
+from openpyxl.cell.cell import MergedCell
 from openpyxl.styles import PatternFill
+from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.utils.exceptions import InvalidFileException
 from zipfile import BadZipFile
 
 from .arrays import VBAArray
 from .errors import VBAError
+from .excel_find import (
+    XL_BY_ROWS, XL_COMMENTS, XL_FORMULAS, XL_NEXT, XL_PREVIOUS,
+    XL_REPLACE_FORMULA, XL_REPLACE_FORMULA2, find_query,
+)
+from .excel_format import CellFormat, excel_color as _excel_color, rgb as _rgb
+from .excel_selection import (
+    MAX_COLUMN, MAX_ROW, contains, current_region, existing_positions, intersect_rects,
+    positions, rect_size, special_cells, union_rects,
+)
 from .filesystem import FileSystem, file_error
-from .values import EMPTY, MISSING, NULL, ErrorValue, integer, string, truth
+from .values import EMPTY, MISSING, NULL, ErrorValue, integer, numeric, string, truth
 
-MAX_ROW = 1048576
-MAX_COLUMN = 16384
 MAX_MATERIALIZED_CELLS = 2_000_000
+XL_PASTE_ALL, XL_PASTE_VALUES, XL_PASTE_FORMATS = -4104, -4163, -4122
+XL_PASTE_NO_OPERATION = -4142
+PASTE_CONSTANTS = {
+    "xlpasteall": XL_PASTE_ALL, "xlpastevalues": XL_PASTE_VALUES, "xlpasteformats": XL_PASTE_FORMATS,
+    "xlpastespecialoperationnone": XL_PASTE_NO_OPERATION, "xlnone": XL_PASTE_NO_OPERATION,
+}
 EXCEL_ERRORS = {2000: "#NULL!", 2007: "#DIV/0!", 2015: "#VALUE!", 2023: "#REF!",
                 2029: "#NAME?", 2036: "#NUM!", 2042: "#N/A", 2043: "#GETTING_DATA"}
 EXCEL_ERROR_CODES = {text: code for code, text in EXCEL_ERRORS.items()}
@@ -30,6 +47,20 @@ def _sheet_value(cell):
     if cell.data_type == "e" and cell.value in EXCEL_ERROR_CODES:
         return ErrorValue(EXCEL_ERROR_CODES[cell.value])
     return cell.value
+
+
+def _cell_text(value):
+    return EXCEL_ERRORS.get(value.code, str(value)) if isinstance(value, ErrorValue) else string(value)
+
+
+@dataclass
+class ClipboardCell:
+    row: int
+    column: int
+    value: object
+    data_type: str | None
+    cached: object
+    styles: dict
 
 
 class Indexed:
@@ -96,6 +127,11 @@ class Application:
         self.StatusBar = False
         self.CutCopyMode = False
         self._clipboard = None
+        self._last_find = None
+        self._search_options = None
+        self._last_replace_case = False
+        self._find_format = CellFormat()
+        self._replace_format = CellFormat()
         self.WorksheetFunction = WorksheetFunction()
 
     def _attach(self, raw, path=None, read_only=False):
@@ -134,6 +170,57 @@ class Application:
     @property
     def Columns(self):
         return self.ActiveSheet.Columns
+
+    @property
+    def FindFormat(self):
+        return self._find_format
+
+    @FindFormat.setter
+    def FindFormat(self, value):
+        self._find_format._assign(value)
+
+    @property
+    def ReplaceFormat(self):
+        return self._replace_format
+
+    @ReplaceFormat.setter
+    def ReplaceFormat(self, value):
+        self._replace_format._assign(value)
+
+    def _range_arguments(self, first, second, rest, named):
+        args = [first, second, *rest]
+        if len(args) > 30:
+            raise VBAError(450)
+        optional = {}
+        for name, value in named.items():
+            if not re.fullmatch(r"arg(?:[3-9]|[12][0-9]|30)", name, re.I):
+                raise VBAError(448, f"Invalid range argument {name!r}")
+            index = int(name[3:])
+            if index <= len(args) or index in optional:
+                raise VBAError(448, f"Duplicate range argument {name!r}")
+            optional[index] = value
+        args.extend(optional[index] for index in sorted(optional))
+        if not all(isinstance(arg, Range) for arg in args):
+            raise VBAError(13, "Expected Range arguments")
+        sheet = first.Parent
+        if sheet.Application is not self or any(arg.Parent is not sheet for arg in args):
+            raise VBAError(1004, "All ranges must be on the same worksheet")
+        sheet.Parent._check()
+        return args
+
+    def Union(self, Arg1, Arg2, *ranges, **named):
+        args = self._range_arguments(Arg1, Arg2, ranges, named)
+        rects = union_rects(rect for arg in args for rect in arg._rects)
+        return Range._from_rects(Arg1.Parent, rects)
+
+    def Intersect(self, Arg1, Arg2, *ranges, **named):
+        args = self._range_arguments(Arg1, Arg2, ranges, named)
+        rects = args[0]._rects
+        for arg in args[1:]:
+            rects = intersect_rects(rects, arg._rects)
+            if not rects:
+                return None
+        return Range._from_rects(Arg1.Parent, rects)
 
     def Goto(self, Reference, Scroll=False):
         reference = Reference if isinstance(Reference, Range) else self.Range(Reference)
@@ -332,6 +419,19 @@ class Worksheets(Indexed):
         return created[0]
 
 
+def _address_parts(address):
+    # Sheet names can contain commas, including when the name is quoted in A1 notation.
+    quoted = False
+    start = 0
+    for index, char in enumerate(address):
+        if char == "'":
+            quoted = not quoted
+        elif char == "," and not quoted:
+            yield address[start:index].strip()
+            start = index + 1
+    yield address[start:].strip()
+
+
 class Worksheet:
     def __init__(self, book, raw):
         self.Parent = book
@@ -403,6 +503,14 @@ class Worksheet:
         if isinstance(Cell1, Range):
             return Cell1
         address = string(Cell1)
+        parts = list(_address_parts(address))
+        if len(parts) > 1:
+            first = self.Range(parts[0])
+            sheet = first.Parent
+            areas = [first, *(sheet.Range(part) for part in parts[1:])]
+            if any(area.Parent is not sheet for area in areas):
+                raise VBAError(1004, "All range areas must be on the same worksheet")
+            return Range._from_rects(sheet, union_rects(rect for area in areas for rect in area._rects))
         if "!" in address:
             sheet, address = address.rsplit("!", 1)
             return self.Parent.Worksheets.Item(sheet.strip("'").replace("''", "'")).Range(address)
@@ -413,10 +521,10 @@ class Worksheet:
             if definition is None:
                 raise VBAError(1004, f"Invalid range {address!r}") from None
             destinations = list(definition.destinations)
-            if len(destinations) != 1:
-                raise VBAError(1004, "Expected a named range with one destination")
-            name, address = destinations[0]
-            return self.Parent.Worksheets.Item(name).Range(address)
+            areas = [self.Parent.Worksheets.Item(name).Range(part) for name, part in destinations]
+            if not areas or any(area.Parent is not areas[0].Parent for area in areas):
+                raise VBAError(1004, "Expected a named range with destinations on one worksheet")
+            return Range._from_rects(areas[0].Parent, union_rects(rect for area in areas for rect in area._rects))
         return Range(self, top or 1, left or 1, bottom or MAX_ROW, right or MAX_COLUMN)
 
     def _selection(self):
@@ -452,7 +560,36 @@ class Range(Indexed):
             raise VBAError(1004, "Range coordinates are outside the worksheet")
         self.Parent, self.Row, self.Column = sheet, top, left
         self._bottom, self._right = bottom, right
+        self._rects = ((top, left, bottom, right),)
         self.Application = sheet.Application
+
+    @classmethod
+    def _from_rects(cls, sheet, rectangles):
+        rects = tuple(rectangles)
+        if not rects:
+            raise VBAError(1004, "No cells were found")
+        if any(not (1 <= r1 <= r2 <= MAX_ROW and 1 <= c1 <= c2 <= MAX_COLUMN)
+               for r1, c1, r2, c2 in rects):
+            raise VBAError(1004, "Range coordinates are outside the worksheet")
+        result = cls(sheet, *rects[0])
+        result._rects = rects
+        return result
+
+    @property
+    def Areas(self):
+        self.Parent.Parent._check()
+        return Areas(self)
+
+    @property
+    def CurrentRegion(self):
+        self.Parent.Parent._check()
+        return Range(self.Parent, *current_region(self.Parent._raw, self.Row, self.Column))
+
+    def SpecialCells(self, Type, Value=MISSING):
+        self.Parent.Parent._check()
+        rects = special_cells(self.Parent._raw, self._rects, (self.Row, self.Column),
+                             integer(Type), Value, self._read)
+        return Range._from_rects(self.Parent, rects)
 
     @property
     def Cells(self):
@@ -467,7 +604,7 @@ class Range(Indexed):
 
     @property
     def CountLarge(self):
-        return (self._bottom - self.Row + 1) * self._width
+        return sum(map(rect_size, self._rects))
 
     @property
     def _width(self):
@@ -475,19 +612,23 @@ class Range(Indexed):
 
     @property
     def Rows(self):
-        return RangeAxis(self, True)
+        return RangeAxis(self.Areas.Item(1), True)
 
     @property
     def Columns(self):
-        return RangeAxis(self, False)
+        return RangeAxis(self.Areas.Item(1), False)
 
     @property
     def EntireRow(self):
-        return Range(self.Parent, self.Row, 1, self._bottom, MAX_COLUMN)
+        return Range._from_rects(self.Parent, union_rects(
+            (top, 1, bottom, MAX_COLUMN) for top, _, bottom, _ in self._rects
+        ))
 
     @property
     def EntireColumn(self):
-        return Range(self.Parent, 1, self.Column, MAX_ROW, self._right)
+        return Range._from_rects(self.Parent, union_rects(
+            (1, left, MAX_ROW, right) for _, left, _, right in self._rects
+        ))
 
     def Item(self, RowIndex, ColumnIndex=MISSING):
         row = integer(RowIndex)
@@ -496,9 +637,8 @@ class Range(Indexed):
             return Range(self.Parent, self.Row + pos, self.Column + offset,
                          self.Row + pos, self.Column + offset)
         column = column_index_from_string(ColumnIndex) if isinstance(ColumnIndex, str) and ColumnIndex.isalpha() else integer(ColumnIndex)
-        return self.Offset(row - 1, column - 1).Resize(1, 1) if self.CountLarge == 1 else Range(
-            self.Parent, self.Row + row - 1, self.Column + column - 1,
-            self.Row + row - 1, self.Column + column - 1)
+        row, column = self.Row + row - 1, self.Column + column - 1
+        return Range(self.Parent, row, column, row, column)
 
     def __iter__(self):
         for row, column in self._positions():
@@ -506,14 +646,13 @@ class Range(Indexed):
 
     def _positions(self):
         self.Parent.Parent._check()
-        for row in range(self.Row, self._bottom + 1):
-            for column in range(self.Column, self._right + 1):
-                yield row, column
+        yield from positions(self._rects)
+
+    def _contains(self, row, col):
+        return any(contains(rect, row, col) for rect in self._rects)
 
     def _existing_positions(self):
-        for row, col in self.Parent._raw._cells:
-            if self.Row <= row <= self._bottom and self.Column <= col <= self._right:
-                yield row, col
+        return existing_positions(self._rects, self.Parent._raw._cells)
 
     def _check_materialization(self):
         if self.CountLarge > MAX_MATERIALIZED_CELLS:
@@ -530,7 +669,141 @@ class Range(Indexed):
             return self.Parent.Parent._cached_value(self.Parent._raw, row, col)
         return _sheet_value(cell)
 
+    def Find(self, What, After=MISSING, LookIn=MISSING, LookAt=MISSING, SearchOrder=MISSING,
+             SearchDirection=XL_NEXT, MatchCase=False, MatchByte=MISSING, SearchFormat=False):
+        direction = integer(SearchDirection)
+        if direction not in {XL_NEXT, XL_PREVIOUS}:
+            raise VBAError(1004, "Invalid Range.Find SearchDirection")
+        app = self.Application
+        query = find_query(app._search_options, _cell_text(What), LookIn, LookAt, SearchOrder,
+                           MatchCase, MatchByte, SearchFormat)
+        result = self._find(query, After, direction)
+        app._search_options = app._last_find = query
+        return result
+
+    def FindNext(self, After=MISSING):
+        return self._find(self.Application._last_find, After, XL_NEXT)
+
+    def FindPrevious(self, After=MISSING):
+        return self._find(self.Application._last_find, After, XL_PREVIOUS)
+
+    def _find(self, query, after, direction):
+        self.Parent.Parent._check()
+        if after is MISSING or after is None:
+            start = (self.Row, self.Column)
+        elif (isinstance(after, Range) and after.Parent is self.Parent and after.CountLarge == 1
+              and self._contains(after.Row, after.Column)):
+            start = (after.Row, after.Column)
+        else:
+            raise VBAError(1004, "Range.Find After must be a single cell in the search range")
+        if query is None:
+            return None
+
+        def order(position):
+            row, col = position
+            first, second = (row, col) if query.order == XL_BY_ROWS else (col, row)
+            return (-first, -second) if direction == XL_PREVIOUS else (first, second)
+
+        start_order = order(start)
+        matches = query.matcher()
+        best, best_rank = None, None
+        # Use the sparse worksheet cells even when VBA searches all of Cells.
+        for position in self._existing_positions():
+            position_order = order(position)
+            rank = (position_order <= start_order, position_order)
+            if best_rank is not None and rank >= best_rank:
+                continue
+            if query.search_format and not self._matches_format(position):
+                continue
+            if query.search_format and not query.text:
+                best, best_rank = position, rank
+                continue
+            value = self._find_value(*position, query.look_in)
+            if value is not EMPTY and matches(_cell_text(value)):
+                best, best_rank = position, rank
+        if best is None:
+            return None
+        row, column = best
+        return Range(self.Parent, row, column, row, column)
+
+    def _matches_format(self, position):
+        cell = self.Parent._raw._cells[position]
+        return not isinstance(cell, MergedCell) and self.Application.FindFormat._matches(cell)
+
+    def Replace(self, What, Replacement, LookAt=MISSING, SearchOrder=MISSING, MatchCase=MISSING,
+                MatchByte=MISSING, SearchFormat=False, ReplaceFormat=False, FormulaVersion=MISSING):
+        book = self.Parent.Parent
+        book._check()
+        if FormulaVersion is not MISSING and integer(FormulaVersion) not in {XL_REPLACE_FORMULA, XL_REPLACE_FORMULA2}:
+            raise VBAError(1004, "Invalid Range.Replace FormulaVersion")
+        app = self.Application
+        query = find_query(app._search_options, _cell_text(What), MISSING, LookAt, SearchOrder,
+                           app._last_replace_case if MatchCase is MISSING else MatchCase,
+                           MatchByte, SearchFormat)
+        replacement = _cell_text(Replacement)
+        replace_format = truth(ReplaceFormat)
+        substitute = query.replacer(replacement)
+        found = False
+        if query.text or query.search_format:
+            for position in self._existing_positions():
+                cell = self.Parent._raw._cells[position]
+                if isinstance(cell, MergedCell) or (query.search_format and not self._matches_format(position)):
+                    continue
+                value = self._find_value(*position, XL_FORMULAS)
+                original = "" if value is EMPTY else _cell_text(value)
+                if not query.text:
+                    new_text, matched = replacement or original, True
+                elif value is EMPTY:
+                    continue
+                else:
+                    new_text, matched = substitute(original)
+                if not matched:
+                    continue
+                if new_text != original:
+                    self._replace_cell_text(cell, new_text)
+                if replace_format:
+                    app.ReplaceFormat._apply(cell)
+                    book._saved = False
+                found = True
+        app._search_options = query
+        app._last_replace_case = query.match_case
+        return found
+
+    def _replace_cell_text(self, cell, text):
+        if not text:
+            self._store_cell(cell, EMPTY)
+            return
+        if cell.data_type == "f" and isinstance(cell.value, ArrayFormula) and text.startswith("="):
+            formula = copy(cell.value)
+            formula.text = text
+            self._store_cell(cell, formula)
+            return
+        value = text
+        if cell.data_type == "n":
+            try:
+                value = numeric(text)
+            except VBAError as error:
+                if error.number not in {6, 13}:
+                    raise
+        elif cell.data_type == "b" and text.casefold() in {"true", "false"}:
+            value = text.casefold() == "true"
+        data_type = "s" if cell.number_format == "@" and isinstance(value, str) and cell.data_type != "f" else None
+        self._store_cell(cell, value, data_type)
+
+    def _find_value(self, row, col, look_in):
+        if look_in == XL_COMMENTS:
+            note = self.Parent._raw._cells[row, col].comment
+            return note.text if note is not None else EMPTY
+        value = self._read(row, col, formula=look_in == XL_FORMULAS)
+        if isinstance(value, ArrayFormula):
+            return value.text if value.text is not None else EMPTY
+        if isinstance(value, DataTableFormula):
+            return EMPTY
+        return value
+
     def _values(self, formula):
+        if len(self._rects) > 1:
+            return self.Areas.Item(1)._values(formula)
         if self.CountLarge == 1:
             return self._read(self.Row, self.Column, formula)
         self._check_materialization()
@@ -541,10 +814,28 @@ class Range(Indexed):
                 array.set((row - self.Row + 1, column - self.Column + 1), value)
         return array
 
+    def _store_cell(self, cell, value, data_type=None):
+        if isinstance(cell, MergedCell):
+            raise VBAError(1004, "Cannot change part of a merged cell")
+        if isinstance(value, ErrorValue):
+            if value.code not in EXCEL_ERRORS:
+                raise VBAError(1004, f"Excel cannot store error code {value.code}")
+            cell.value = EXCEL_ERRORS[value.code]
+            cell.data_type = "e"
+        else:
+            cell.value = None if value is EMPTY or value is NULL else value
+            if data_type is not None and cell.value is not None:
+                cell.data_type = data_type
+        book = self.Parent.Parent
+        book._changed_formulas.add((self.Parent._raw, cell.row, cell.column))
+        book._saved = False
+
     def _write(self, value):
         if isinstance(value, Range):
             value = value.Value
         array = value if isinstance(value, VBAArray) else None
+        if array is not None and len(self._rects) > 1:
+            raise VBAError(1004, "Array assignment requires a single area")
         if array is not None and (array.bounds is None or len(array.bounds) not in {1, 2}):
             raise VBAError(1004, "Expected a one- or two-dimensional array")
         book = self.Parent.Parent
@@ -563,20 +854,10 @@ class Range(Indexed):
                 offsets = (columns,) if len(array.bounds) == 1 else (rows, columns)
                 indices = tuple(lower + offset for offset, (lower, _) in zip(offsets, array.bounds))
                 if any(index > bound[1] for index, bound in zip(indices, array.bounds)):
-                    cell.value = "#N/A"
-                    book._saved = False
-                    book._changed_formulas.add((self.Parent._raw, row, col))
+                    self._store_cell(cell, "#N/A")
                     continue
                 item = array.get(indices)
-            if isinstance(item, ErrorValue):
-                if item.code not in EXCEL_ERRORS:
-                    raise VBAError(1004, f"Excel cannot store error code {item.code}")
-                cell.value = EXCEL_ERRORS[item.code]
-                cell.data_type = "e"
-            else:
-                cell.value = None if item is EMPTY or item is NULL else item
-            book._changed_formulas.add((self.Parent._raw, row, col))
-            book._saved = False
+            self._store_cell(cell, item)
 
     @property
     def Value(self):
@@ -606,8 +887,7 @@ class Range(Indexed):
     def Text(self):
         if self.CountLarge != 1:
             return NULL
-        value = self.Value
-        return EXCEL_ERRORS.get(value.code, str(value)) if isinstance(value, ErrorValue) else string(value)
+        return _cell_text(self.Value)
 
     @property
     def Font(self):
@@ -650,18 +930,24 @@ class Range(Indexed):
             return ("$" if truth(ColumnAbsolute) else "") + get_column_letter(col) + (
                 "$" if truth(RowAbsolute) else "") + str(row)
 
-        result = coordinate(self.Row, self.Column)
-        if self.CountLarge != 1:
-            result += ":" + coordinate(self._bottom, self._right)
+        prefix = ""
         if truth(External):
             sheet = self.Parent.Name.replace("'", "''")
-            result = f"'[{self.Parent.Parent.Name}]{sheet}'!{result}"
-        return result
+            prefix = f"'[{self.Parent.Parent.Name}]{sheet}'!"
+        addresses = []
+        for top, left, bottom, right in self._rects:
+            result = coordinate(top, left)
+            if (top, left) != (bottom, right):
+                result += ":" + coordinate(bottom, right)
+            addresses.append(prefix + result)
+        return ",".join(addresses)
 
     def Offset(self, RowOffset=0, ColumnOffset=0):
         row, column = integer(RowOffset), integer(ColumnOffset)
-        return Range(self.Parent, self.Row + row, self.Column + column,
-                     self._bottom + row, self._right + column)
+        return Range._from_rects(self.Parent, (
+            (top + row, left + column, bottom + row, right + column)
+            for top, left, bottom, right in self._rects
+        ))
 
     def Resize(self, RowSize=MISSING, ColumnSize=MISSING):
         height = self._bottom - self.Row + 1 if RowSize is MISSING else integer(RowSize)
@@ -722,57 +1008,73 @@ class Range(Indexed):
         for row, col in self._existing_positions():
             self._cell(row, col)._style = None
 
+    def _require_single_area(self, operation):
+        if len(self._rects) != 1:
+            raise VBAError(1004, f"{operation} requires a single area")
+
     def Copy(self, Destination=MISSING):
+        self._require_single_area("Copy")
         self._check_materialization()
-        styles = ("alignment", "border", "fill", "font", "number_format", "protection")
+        if Destination is not MISSING and not isinstance(Destination, Range):
+            raise VBAError(424)
+
         entries = []
+        style_names = ("alignment", "border", "fill", "font", "number_format", "protection")
         for row, col in self._positions():
             cell = self.Parent._raw._cells.get((row, col))
-            formatting = {name: copy(getattr(cell, name)) for name in styles} if cell is not None and cell.has_style else {}
-            entries.append((row - self.Row, col - self.Column, None if cell is None else cell.value, formatting))
+            value, data_type, cached, styles = None, None, EMPTY, {}
+            if cell is not None:
+                value, data_type = copy(cell.value), cell.data_type
+                if Destination is MISSING and data_type == "f":
+                    cached = self._read(row, col)
+                if cell.has_style:
+                    styles = {name: copy(getattr(cell, name)) for name in style_names}
+            entries.append(ClipboardCell(row - self.Row, col - self.Column, value, data_type, cached, styles))
         if Destination is MISSING:
             self.Application._clipboard = entries
             self.Application.CutCopyMode = 1
-        elif not isinstance(Destination, Range):
-            raise VBAError(424)
         else:
             Destination._paste(entries)
 
-    def _paste(self, entries):
-        if entries and (self.Row + entries[-1][0] > MAX_ROW or self.Column + entries[-1][1] > MAX_COLUMN):
-            raise VBAError(1004, "Paste area falls outside the worksheet")
-        for y, x, value, styles in entries:
-            target = self._cell(self.Row + y, self.Column + x)
-            # Keep formula text, including references, intact during the copy.
-            target.value = value
-            target._style = None
-            for name, style in styles.items():
-                setattr(target, name, style)
-            book = self.Parent.Parent
-            book._changed_formulas.add((self.Parent._raw, target.row, target.column))
-            book._saved = False
+    def _paste(self, entries, mode=XL_PASTE_ALL, transpose=False):
+        self._require_single_area("Paste")
+        self.Parent.Parent._check()
 
-    def PasteSpecial(self, Paste=-4104, Operation=-4142, SkipBlanks=False, Transpose=False):
-        if (integer(Paste), integer(Operation)) != (-4104, -4142) or truth(SkipBlanks) or truth(Transpose):
+        def coordinates(entry):
+            if transpose:
+                return self.Row + entry.column, self.Column + entry.row
+            return self.Row + entry.row, self.Column + entry.column
+
+        last_row, last_col = coordinates(entries[-1])
+        if last_row > MAX_ROW or last_col > MAX_COLUMN:
+            raise VBAError(1004, "Paste area falls outside the worksheet")
+        raw = self.Parent._raw
+        if any(isinstance(raw._cells.get(coordinates(entry)), MergedCell) for entry in entries):
+            raise VBAError(1004, "Cannot paste into part of a merged cell")
+
+        for entry in entries:
+            target = self._cell(*coordinates(entry))
+            if mode != XL_PASTE_FORMATS:
+                if mode == XL_PASTE_VALUES and entry.data_type == "f":
+                    result = entry.cached
+                    self._store_cell(target, result, "s" if isinstance(result, str) else None)
+                else:
+                    self._store_cell(target, copy(entry.value), entry.data_type)
+            if mode != XL_PASTE_VALUES:
+                target._style = None
+                for name, style in entry.styles.items():
+                    setattr(target, name, copy(style))
+                self.Parent.Parent._saved = False
+
+    def PasteSpecial(self, Paste=XL_PASTE_ALL, Operation=XL_PASTE_NO_OPERATION, SkipBlanks=False, Transpose=False):
+        mode = integer(Paste)
+        if (mode not in {XL_PASTE_ALL, XL_PASTE_VALUES, XL_PASTE_FORMATS}
+                or integer(Operation) != XL_PASTE_NO_OPERATION or truth(SkipBlanks)):
             raise VBAError(1004, "Unsupported PasteSpecial options")
         if self.Application._clipboard is None or not self.Application.CutCopyMode:
             raise VBAError(1004, "Clipboard is empty")
-        self._paste(self.Application._clipboard)
+        self._paste(self.Application._clipboard, mode, truth(Transpose))
 
-
-def _excel_color(color):
-    if color is None or color.type != "rgb":
-        return 0
-    rgb = color.rgb[-6:]
-    red, green, blue = (int(rgb[index:index + 2], 16) for index in (0, 2, 4))
-    return red + 256 * green + 65536 * blue
-
-
-def _rgb(color):
-    value = integer(color)
-    if not 0 <= value <= 0xFFFFFF:
-        raise VBAError(1004, "Expected a 24-bit Excel color")
-    return "FF" + "".join(f"{(value >> shift) & 255:02X}" for shift in (0, 8, 16))
 
 
 class RangeStyle:
@@ -864,6 +1166,26 @@ class RangeInterior(RangeStyle):
     def Color(self, value):
         color = _rgb(value)
         self._set("fill", lambda _: PatternFill(patternType="solid", fgColor=color))
+
+
+class Areas(Indexed):
+    def __init__(self, parent):
+        self.Parent = parent
+
+    @property
+    def Count(self):
+        return len(self.Parent._rects)
+
+    def Item(self, Index):
+        index = integer(Index)
+        if not 1 <= index <= self.Count:
+            raise VBAError(1004, "Area index is outside the range")
+        if self.Count == 1:
+            return self.Parent
+        return Range(self.Parent.Parent, *self.Parent._rects[index - 1])
+
+    def __iter__(self):
+        return (self.Item(index) for index in range(1, self.Count + 1))
 
 
 class RangeAxis(Indexed):

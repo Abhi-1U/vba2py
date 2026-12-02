@@ -10,6 +10,10 @@ from decimal import Decimal
 
 from .arrays import VBAArray
 from .errors import VBAError
+from .excel import PASTE_CONSTANTS
+from .excel_find import FIND_CONSTANTS
+from .excel_format import FORMAT_CONSTANTS
+from .excel_selection import SELECTION_CONSTANTS
 from .formatting import format_currency, format_datetime, format_number, format_percent, format_value
 from .library import LIBRARY_CONSTANTS, LIBRARY_FUNCTIONS, first_day_of_week
 from .values import (
@@ -19,6 +23,10 @@ from .values import (
 
 CONSTANTS = {
     **LIBRARY_CONSTANTS,
+    **FIND_CONSTANTS,
+    **FORMAT_CONSTANTS,
+    **PASTE_CONSTANTS,
+    **SELECTION_CONSTANTS,
     "vbgeneraldate": 0, "vblongdate": 1, "vbshortdate": 2, "vblongtime": 3, "vbshorttime": 4,
     "vbusedefault": -2, "vbtrue": -1, "vbfalse": 0,
     "vbcr": "\r", "vblf": "\n", "vbcrlf": "\r\n", "vbnewline": "\r\n", "vbtab": "\t",
@@ -38,14 +46,14 @@ CONSTANTS = {
     "xlcalculationautomatic": -4105, "xlcalculationmanual": -4135,
     "xlopenxmlworkbook": 51, "xlopenxmlworkbookmacroenabled": 52,
     "xlopenxmltemplatemacroenabled": 53, "xlopenxmltemplate": 54,
-    "xlpasteall": -4104, "xlpastespecialoperationnone": -4142, "xla1": 1, "xlr1c1": -4150,
+    "xla1": 1, "xlr1c1": -4150,
     "xlerrnull": 2000, "xlerrdiv0": 2007, "xlerrvalue": 2015, "xlerrref": 2023,
     "xlerrname": 2029, "xlerrnum": 2036, "xlerrna": 2042, "xlerrgettingdata": 2043,
     "xlworksheet": -4167, "xlsheetvisible": -1, "xlsheethidden": 0, "xlsheetveryhidden": 2,
 }
 EXCEL_GLOBALS = {
     "workbooks", "activeworkbook", "activesheet", "activecell", "worksheets", "sheets",
-    "range", "cells", "rows", "columns", "selection", "worksheetfunction",
+    "range", "cells", "rows", "columns", "selection", "worksheetfunction", "union", "intersect",
 }
 
 
