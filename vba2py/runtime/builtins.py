@@ -11,9 +11,13 @@ from decimal import Decimal
 from .arrays import VBAArray
 from .errors import VBAError
 from .excel import PASTE_CONSTANTS
+from .excel_filters import FILTER_CONSTANTS
 from .excel_find import FIND_CONSTANTS
 from .excel_format import FORMAT_CONSTANTS
+from .excel_records import RECORD_CONSTANTS
 from .excel_selection import SELECTION_CONSTANTS
+from .excel_tables import TABLE_CONSTANTS
+from .excel_text import TEXT_CONSTANTS
 from .formatting import format_currency, format_datetime, format_number, format_percent, format_value
 from .library import LIBRARY_CONSTANTS, LIBRARY_FUNCTIONS, first_day_of_week
 from .values import (
@@ -27,6 +31,10 @@ CONSTANTS = {
     **FORMAT_CONSTANTS,
     **PASTE_CONSTANTS,
     **SELECTION_CONSTANTS,
+    **RECORD_CONSTANTS,
+    **FILTER_CONSTANTS,
+    **TABLE_CONSTANTS,
+    **TEXT_CONSTANTS,
     "vbgeneraldate": 0, "vblongdate": 1, "vbshortdate": 2, "vblongtime": 3, "vbshorttime": 4,
     "vbusedefault": -2, "vbtrue": -1, "vbfalse": 0,
     "vbcr": "\r", "vblf": "\n", "vbcrlf": "\r\n", "vbnewline": "\r\n", "vbtab": "\t",

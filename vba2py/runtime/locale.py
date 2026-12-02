@@ -55,7 +55,7 @@ def _currency_tokens(locale):
     return tuple(sorted((token.casefold() for token in tokens), key=len, reverse=True))
 
 
-def parse_local_number(text):
+def parse_local_number(text, *, decimal_symbol=None, group_symbol=None):
     """Parse a localized number into an exact Decimal, or raise ValueError."""
     locale = current_locale()
     text = text.translate(_BIDI_MARKS).strip()
@@ -84,13 +84,13 @@ def parse_local_number(text):
         exponent = "E" + match[1].replace("−", "-") + match[2]
         text = text[:match.start()]
 
-    decimal = get_decimal_symbol(locale)
-    group = get_group_symbol(locale)
+    decimal = get_decimal_symbol(locale) if decimal_symbol is None else decimal_symbol
+    group = get_group_symbol(locale) if group_symbol is None else group_symbol
     # Windows settings often use space where CLDR specifies a non-breaking space.
     if group.isspace():
         text = _SPACE_GROUPS.sub(group, text)
     whole, point, fraction = text.partition(decimal)
-    if group in whole:
+    if group and group in whole:
         parts = whole.split(group)
         primary, secondary = locale.decimal_formats[None].grouping
         if (not parts[0].isdecimal() or not 1 <= len(parts[0]) <= secondary

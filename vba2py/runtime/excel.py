@@ -11,21 +11,28 @@ from openpyxl import Workbook as OpenpyxlWorkbook, load_workbook
 from openpyxl.cell.cell import MergedCell
 from openpyxl.styles import PatternFill
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
+from openpyxl.worksheet.filters import AutoFilter as AutoFilterData
 from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.utils.exceptions import InvalidFileException
 from zipfile import BadZipFile
 
 from .arrays import VBAArray
 from .errors import VBAError
+from .excel_filters import AutoFilterView, WorksheetFilters, advanced_filter, range_auto_filter
 from .excel_find import (
     XL_BY_ROWS, XL_COMMENTS, XL_FORMULAS, XL_NEXT, XL_PREVIOUS,
     XL_REPLACE_FORMULA, XL_REPLACE_FORMULA2, find_query,
 )
 from .excel_format import CellFormat, excel_color as _excel_color, rgb as _rgb
+from .excel_records import (
+    XL_ASCENDING, XL_NO, XL_SORT_NORMAL, XL_SORT_ROWS, remove_duplicates, sort_range,
+)
 from .excel_selection import (
     MAX_COLUMN, MAX_ROW, contains, current_region, existing_positions, intersect_rects,
     positions, rect_size, special_cells, union_rects,
 )
+from .excel_tables import ListObjects, structured_range
+from .excel_text import XL_DELIMITED, XL_DOUBLE_QUOTE, text_to_columns
 from .filesystem import FileSystem, file_error
 from .values import EMPTY, MISSING, NULL, ErrorValue, integer, numeric, string, truth
 
@@ -244,6 +251,7 @@ class Workbook:
         self._cache_loaded = False
         self._cache_path = path
         self._changed_formulas = set()
+        self._moved_formula_results = {}
         self._wrappers = {}
         self.ReadOnly = read_only
         self.Worksheets = Worksheets(self)
@@ -288,7 +296,10 @@ class Workbook:
         return self._wrappers[raw]
 
     def _cached_value(self, sheet, row, column):
-        if (sheet, row, column) in self._changed_formulas or self._cache_path is None:
+        position = (sheet, row, column)
+        if position in self._moved_formula_results:
+            return self._moved_formula_results[position]
+        if position in self._changed_formulas or self._cache_path is None:
             return EMPTY
         if not self._cache_loaded:
             self._cache = load_workbook(self._cache_path, data_only=True)
@@ -422,11 +433,14 @@ class Worksheets(Indexed):
 def _address_parts(address):
     # Sheet names can contain commas, including when the name is quoted in A1 notation.
     quoted = False
+    brackets = 0
     start = 0
     for index, char in enumerate(address):
-        if char == "'":
+        if char == "'" and not brackets:
             quoted = not quoted
-        elif char == "," and not quoted:
+        elif not quoted and char in "[]":
+            brackets += 1 if char == "[" else -1
+        elif char == "," and not quoted and not brackets:
             yield address[start:index].strip()
             start = index + 1
     yield address[start:].strip()
@@ -439,6 +453,42 @@ class Worksheet:
         self._raw = raw
         self._original_name = raw.title
         self._selected = "A1"
+        self._list_objects = ListObjects(self)
+        self._filters = WorksheetFilters(self)
+
+    @property
+    def ListObjects(self):
+        self.Parent._check()
+        return self._list_objects
+
+    @property
+    def AutoFilter(self):
+        self.Parent._check()
+        auto = self._raw.auto_filter
+        return AutoFilterView(self, auto) if auto.ref else None
+
+    @property
+    def AutoFilterMode(self):
+        self.Parent._check()
+        return bool(self._raw.auto_filter.ref)
+
+    @AutoFilterMode.setter
+    def AutoFilterMode(self, value):
+        self.Parent._check()
+        if truth(value):
+            raise VBAError(1004, "Use Range.AutoFilter to enable filter dropdowns")
+        self._filters.install(AutoFilterData())
+
+    @property
+    def FilterMode(self):
+        self.Parent._check()
+        return self._filters.mode
+
+    def ShowAllData(self):
+        self.Parent._check()
+        if not self.FilterMode:
+            raise VBAError(1004, "No filtering is active")
+        self._filters.show_all()
 
     @property
     def Name(self):
@@ -519,6 +569,9 @@ class Worksheet:
         except ValueError:
             definition = self._raw.defined_names.get(address) or self.Parent._raw.defined_names.get(address)
             if definition is None:
+                target = structured_range(self.Parent, address)
+                if target is not MISSING and target is not None:
+                    return target
                 raise VBAError(1004, f"Invalid range {address!r}") from None
             destinations = list(definition.destinations)
             areas = [self.Parent.Worksheets.Item(name).Range(part) for name, part in destinations]
@@ -584,6 +637,36 @@ class Range(Indexed):
     def CurrentRegion(self):
         self.Parent.Parent._check()
         return Range(self.Parent, *current_region(self.Parent._raw, self.Row, self.Column))
+
+    @property
+    def ListObject(self):
+        return self.Parent.ListObjects._at(self.Row, self.Column)
+
+    def AutoFilter(self, Field=MISSING, Criteria1=MISSING, Operator=MISSING, Criteria2=MISSING,
+                   SubField=MISSING, VisibleDropDown=MISSING):
+        range_auto_filter(self, Field, Criteria1, Operator, Criteria2, SubField, VisibleDropDown)
+
+    def AdvancedFilter(self, Action, CriteriaRange=MISSING, CopyToRange=MISSING, Unique=False):
+        advanced_filter(self, Action, CriteriaRange, CopyToRange, Unique)
+
+    def TextToColumns(self, Destination=MISSING, DataType=XL_DELIMITED, TextQualifier=XL_DOUBLE_QUOTE,
+                      ConsecutiveDelimiter=False, Tab=True, Semicolon=False, Comma=False, Space=False,
+                      Other=False, OtherChar=MISSING, FieldInfo=MISSING, DecimalSeparator=MISSING,
+                      ThousandsSeparator=MISSING, TrailingMinusNumbers=False):
+        text_to_columns(self, Destination, DataType, TextQualifier, ConsecutiveDelimiter,
+                        Tab, Semicolon, Comma, Space, Other, OtherChar, FieldInfo,
+                        DecimalSeparator, ThousandsSeparator, TrailingMinusNumbers)
+
+    def Sort(self, Key1=MISSING, Order1=XL_ASCENDING, Key2=MISSING, Type=MISSING,
+             Order2=XL_ASCENDING, Key3=MISSING, Order3=XL_ASCENDING, Header=XL_NO,
+             OrderCustom=MISSING, MatchCase=False, Orientation=XL_SORT_ROWS, SortMethod=1,
+             DataOption1=XL_SORT_NORMAL, DataOption2=XL_SORT_NORMAL, DataOption3=XL_SORT_NORMAL):
+        sort_range(self, (Key1, Key2, Key3), (Order1, Order2, Order3),
+                   (DataOption1, DataOption2, DataOption3), Header, MatchCase, Orientation,
+                   OrderCustom, SortMethod, Type)
+
+    def RemoveDuplicates(self, Columns, Header=XL_NO):
+        remove_duplicates(self, Columns, Header)
 
     def SpecialCells(self, Type, Value=MISSING):
         self.Parent.Parent._check()
@@ -814,7 +897,7 @@ class Range(Indexed):
                 array.set((row - self.Row + 1, column - self.Column + 1), value)
         return array
 
-    def _store_cell(self, cell, value, data_type=None):
+    def _store_cell(self, cell, value, data_type=None, *, cached=EMPTY):
         if isinstance(cell, MergedCell):
             raise VBAError(1004, "Cannot change part of a merged cell")
         if isinstance(value, ErrorValue):
@@ -827,7 +910,12 @@ class Range(Indexed):
             if data_type is not None and cell.value is not None:
                 cell.data_type = data_type
         book = self.Parent.Parent
-        book._changed_formulas.add((self.Parent._raw, cell.row, cell.column))
+        position = self.Parent._raw, cell.row, cell.column
+        book._changed_formulas.add(position)
+        if cell.data_type == "f" and cached is not EMPTY:
+            book._moved_formula_results[position] = cached
+        else:
+            book._moved_formula_results.pop(position, None)
         book._saved = False
 
     def _write(self, value):
